@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Resource-Efficient Widget Lifecycle**: Closing the widget now unmounts its internal Shadow DOM content to release decoded gallery image bitmaps and active CSS animations while retaining lightweight parsed strings in memory until a chat switch or character edit.
 - **Host Version Target**: Updated `minimum_lumiverse_version` in `spindle.json` to `1.3.0`.
 
+### Removed
+
+- **Legacy Phone-line Handler**: Removed the redundant `phoneline` RPC handler for character notes since Looking Glass is strictly a read-only rendering widget and Creator Notes are natively editable by LumiAgent.
+
 ## [1.2.0] - 2026-10-12
 
 ### Added
