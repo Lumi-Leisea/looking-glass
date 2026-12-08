@@ -40,7 +40,7 @@ export function setup(ctx: SpindleFrontendContext) {
       const settingsMount = ctx.ui.mount("settings_extensions");
       const settingsUI = createSettingsUI((settings) => {
         windowUI.setSettings(settings);
-        if (settings.renderMode === "global" && settings.alwaysInject && !windowUI.hasNotes()) {
+        if (settings.renderMode === "global" && settings.alwaysInject && !windowUI.hasFreshNotes()) {
           requestNotes();
         }
       });
@@ -79,7 +79,7 @@ export function setup(ctx: SpindleFrontendContext) {
       widgetContent.addEventListener("click", (e) => {
         e.stopPropagation();
         windowUI.toggle();
-        if (windowUI.isOpen()) {
+        if (windowUI.isOpen() && !windowUI.hasFreshNotes()) {
           requestNotes();
         }
       });
@@ -96,11 +96,24 @@ export function setup(ctx: SpindleFrontendContext) {
   // 6. Backend message handling
   const msgUnsub = ctx.onBackendMessage((msg: any) => {
     if (msg.type === "notes_result") {
-      if (msg.characterId) windowUI.setCharacterId(msg.characterId);
-      windowUI.setNotes({ status: msg.status ?? "ok", text: msg.notes ?? "" });
+      windowUI.setCharacterId(msg.characterId || "");
+      windowUI.setNotes({
+        status: msg.status ?? "ok",
+        text: msg.notes ?? "",
+        assetMap: msg.assetMap,
+      });
     } else if (msg.type === "chat_switched") {
+      windowUI.clearNotes();
       if (windowUI.isOpen() || globalStylesWanted()) {
         requestNotes();
+      }
+    } else if (msg.type === "character_edited") {
+      const activeCharId = windowUI.getCharacterId();
+      if (!activeCharId || !msg.characterId || msg.characterId === activeCharId) {
+        windowUI.clearNotes();
+        if (windowUI.isOpen() || globalStylesWanted()) {
+          requestNotes();
+        }
       }
     }
   });
@@ -112,7 +125,9 @@ export function setup(ctx: SpindleFrontendContext) {
       const detail = (e as CustomEvent)?.detail;
       if (detail && (detail.extensionId === "looking_glass" || detail.extensionId === "looking-glass")) {
         windowUI.show();
-        requestNotes();
+        if (!windowUI.hasFreshNotes()) {
+          requestNotes();
+        }
       }
     };
     window.addEventListener("spindle:desktop-widget-returned", handleReturned);

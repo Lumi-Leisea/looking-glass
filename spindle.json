@@ -1,6 +1,6 @@
 {
   "identifier": "looking_glass",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "name": "Looking Glass",
   "author": "Eleisea",
   "github": "https://github.com/Lumi-Leisea/looking-glass",
@@ -14,5 +14,5 @@
   ],
   "entry_backend": "dist/backend.js",
   "entry_frontend": "dist/frontend.js",
-  "minimum_lumiverse_version": "0.8.6"
+  "minimum_lumiverse_version": "1.3.0"
 }

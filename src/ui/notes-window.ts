@@ -10,6 +10,8 @@ export interface NotesPayload {
   status: NotesStatus;
   /** Resolved creator notes when `status` is "ok"; a human-readable message otherwise. */
   text: string;
+  /** Optional map of `gallery://...` and character asset references to local image IDs. */
+  assetMap?: Record<string, string>;
 }
 
 export interface NotesWindow {
@@ -18,6 +20,9 @@ export interface NotesWindow {
   toggle(): void;
   isOpen(): boolean;
   hasNotes(): boolean;
+  hasFreshNotes(): boolean;
+  getCharacterId(): string;
+  clearNotes(): void;
   setNotes(payload: NotesPayload): void;
   setCharacterId(id: string): void;
   setSettings(settings: LgSettings): void;
@@ -87,6 +92,8 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
 
   let settings: LgSettings = loadSettings();
   let notes: NotesPayload = { status: "loading", text: "" };
+  let notesFresh = false;
+  let currentCharacterId = "";
   let open = poppedOut;
 
   let rendered: RenderedNotes | null = null;
@@ -268,7 +275,7 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
           if (floatWidget) {
             floatWidget.moveTo(pendingLeft, pendingTop);
           } else {
-            root.style.top = `${pendingLeft}px`;
+            root.style.top = `${pendingTop}px`;
             root.style.left = `${pendingLeft}px`;
             root.style.right = "auto";
           }
@@ -290,7 +297,7 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
       if (floatWidget) {
         floatWidget.moveTo(pendingLeft, pendingTop);
       } else {
-        root.style.top = `${pendingLeft}px`;
+        root.style.top = `${pendingTop}px`;
         root.style.left = `${pendingLeft}px`;
       }
       savePrefs();
@@ -380,10 +387,18 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
     return notes.status === "ok" && notes.text.trim().length > 0;
   }
 
+  function serializeAssetMap(assetMap?: Record<string, string>): string {
+    if (!assetMap) return "";
+    const keys = Object.keys(assetMap).sort();
+    if (keys.length === 0) return "";
+    return keys.map((k) => `${k}=${assetMap[k]}`).join("&");
+  }
+
   function ensureRendered(): void {
-    if (renderedFor === notes.text && rendered) return;
+    const cacheKey = `${notes.text}\0${serializeAssetMap(notes.assetMap)}`;
+    if (renderedFor === cacheKey && rendered) return;
     try {
-      rendered = renderNotes(notes.text);
+      rendered = renderNotes(notes.text, notes.assetMap);
     } catch (err) {
       console.error("[Looking Glass] Failed to render creator notes", err);
       rendered = {
@@ -394,7 +409,7 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
         hoisted: "",
       };
     }
-    renderedFor = notes.text;
+    renderedFor = cacheKey;
   }
 
   /** Global mode: the notes' ambient (position:fixed) elements live in a page-level layer. */
@@ -421,8 +436,20 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
     layerKey = renderedFor;
   }
 
+  /** Release mounted widget DOM nodes, decoded image bitmaps, and scoped author CSS while closed. */
+  function unmountWindowDom(): void {
+    if (!windowKey && !content.innerHTML && !authorStyle.textContent) return;
+    windowKey = "";
+    authorStyle.textContent = "";
+    content.className = "lg-window-content";
+    content.innerHTML = "";
+  }
+
   function renderWindow(): void {
-    if (!open) return;
+    if (!open) {
+      unmountWindowDom();
+      return;
+    }
 
     const key = `${notes.status}|${renderedFor}|${notes.text.length}|${settings.renderMode}|${layer ? 1 : 0}`;
     if (key === windowKey) return;
@@ -492,12 +519,27 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
     toggle,
     isOpen: () => open,
     hasNotes,
+    hasFreshNotes: () => notesFresh,
+    getCharacterId: () => currentCharacterId,
+    clearNotes() {
+      notesFresh = false;
+      currentCharacterId = "";
+      root.removeAttribute("data-char-id");
+      notes = { status: "loading", text: "" };
+      rendered = null;
+      renderedFor = "";
+      windowKey = "";
+      update();
+    },
     setNotes(payload) {
       notes = payload;
+      notesFresh = payload.status !== "loading";
       update();
     },
     setCharacterId(id) {
-      root.setAttribute("data-char-id", id);
+      currentCharacterId = id;
+      if (id) root.setAttribute("data-char-id", id);
+      else root.removeAttribute("data-char-id");
     },
     setSettings(next) {
       settings = next;
@@ -505,6 +547,9 @@ export function createNotesWindow(ctx: SpindleFrontendContext): NotesWindow {
       update();
     },
     destroy() {
+      unmountWindowDom();
+      rendered = null;
+      renderedFor = "";
       layer?.destroy();
       layer = null;
       hoistedStyle.clear();

@@ -4177,6 +4177,180 @@ var SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|apng|jpeg|jpg|gif|webp|avif|bmp);/
 var FORBID_TAGS = ["script", "iframe", "frame", "object", "embed", "meta", "base", "link", "math", "style", "form"];
 var FORBID_ATTR = ["srcdoc", "formaction"];
 var ALLOWED_IMPORT_HOSTS = new Set(["fonts.googleapis.com"]);
+var GALLERY_IMAGE_REFERENCE_PREFIX = "gallery://";
+var RISU_IMG_TAG_RE = /<img="([^"]+)">/gi;
+function assetStem(name) {
+  const base = name.split("/").pop() || name;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+function resolveGalleryImageId(source, assetMap) {
+  if (!source.toLowerCase().startsWith(GALLERY_IMAGE_REFERENCE_PREFIX))
+    return;
+  const normalized = GALLERY_IMAGE_REFERENCE_PREFIX + source.slice(GALLERY_IMAGE_REFERENCE_PREFIX.length);
+  return assetMap[source] ?? assetMap[normalized] ?? assetMap[normalized.toLowerCase()];
+}
+function resolveAssetId(source, assetMap) {
+  const trimmed = source.trim();
+  if (!trimmed)
+    return;
+  const galleryId = resolveGalleryImageId(trimmed, assetMap);
+  if (galleryId)
+    return galleryId;
+  const cleaned = trimmed.startsWith("embeded://") ? trimmed.slice("embeded://".length) : trimmed;
+  return assetMap[cleaned] ?? assetMap[assetStem(cleaned)];
+}
+function replaceHtmlImageSources(text, mode, replace) {
+  const images = /<img\b/gi;
+  let image = images.exec(text);
+  if (!image)
+    return text;
+  const sources = mode === "gallery" ? /(?=(\ssrc\s*=\s*(["'])([^"']+)\2))/gi : /(?=(\bsrc=(["'])([^"']+)["']))/gi;
+  const nextSource = () => {
+    const source = sources.exec(text);
+    if (source)
+      sources.lastIndex = source.index + 1;
+    return source;
+  };
+  sources.lastIndex = images.lastIndex;
+  let source = nextSource();
+  let end = 0;
+  let copied = 0;
+  const output = [];
+  do {
+    const prefixEnd = text.indexOf(">", images.lastIndex);
+    if (prefixEnd < 0)
+      break;
+    if (source && source.index < images.lastIndex) {
+      sources.lastIndex = images.lastIndex;
+      source = nextSource();
+    }
+    let selected;
+    while (source && source.index < prefixEnd) {
+      const attributeEnd = source.index + source[1].length;
+      if (end < attributeEnd)
+        end = text.indexOf(">", attributeEnd);
+      if (end < 0)
+        break;
+      selected = { source, end };
+      if (mode === "gallery")
+        break;
+      source = nextSource();
+    }
+    if (selected) {
+      const { source: match, end: tagEnd } = selected;
+      const attributeStart = match.index + (mode === "gallery" ? 1 : 0);
+      output.push(text.slice(copied, image.index), replace(text.slice(image.index, tagEnd + 1), text.slice(images.lastIndex, attributeStart), match[2], match[3], text.slice(match.index + match[1].length, tagEnd)));
+      copied = tagEnd + 1;
+      images.lastIndex = copied;
+    } else {
+      images.lastIndex = prefixEnd + 1;
+    }
+    if (end < 0)
+      break;
+  } while (image = images.exec(text));
+  return output.length ? output.join("") + text.slice(copied) : text;
+}
+function resolveRisuAssetTags(text, assetMap) {
+  if (!text.includes('<img="'))
+    return text;
+  RISU_IMG_TAG_RE.lastIndex = 0;
+  return text.replace(RISU_IMG_TAG_RE, (match, assetName) => {
+    const imageId = resolveAssetId(assetName, assetMap);
+    if (imageId)
+      return `
+
+![${assetName.replace(/[[\]]/g, "")}](/api/v1/images/${encodeURIComponent(imageId)})
+
+`;
+    return match;
+  });
+}
+function resolveGalleryImageSourcesInHtml(text, assetMap) {
+  text = text.replace(/\burl\(\s*(["']?)(gallery:\/\/[^\s"'()]+)\1\s*\)/gi, (match, _quote, source) => {
+    const imageId = resolveGalleryImageId(source, assetMap);
+    return imageId ? `url(/api/v1/images/${encodeURIComponent(imageId)})` : match;
+  });
+  text = text.replace(/(<img\b[^>]*?\ssrc\s*=\s*)(gallery:\/\/[^\s"'<>]+)(?=[\s/>])/gi, (match, before, source) => {
+    const imageId = resolveGalleryImageId(source, assetMap);
+    return imageId ? `${before}"/api/v1/images/${encodeURIComponent(imageId)}"` : match;
+  });
+  return replaceHtmlImageSources(text, "gallery", (match, before, quote, source, after) => {
+    const trimmed = source.trim();
+    if (/^(?:https?:\/\/|\/|data:|blob:)/i.test(trimmed))
+      return match;
+    const imageId = resolveAssetId(trimmed, assetMap);
+    if (!imageId)
+      return match;
+    const localSource = `/api/v1/images/${encodeURIComponent(imageId)}`;
+    return `<img${before}src=${quote}${localSource}${quote}${after}>`;
+  });
+}
+function resolveMarkdownImgTags(text, assetMap) {
+  let copied = 0;
+  let cursor = 0;
+  const output = [];
+  while ((cursor = text.indexOf("![", cursor)) !== -1) {
+    let labelEnd = -1;
+    for (let i = cursor + 2;i < text.length; i++) {
+      if (text[i] === "\\") {
+        i++;
+        continue;
+      }
+      if (text[i] === "]") {
+        labelEnd = i;
+        break;
+      }
+    }
+    if (labelEnd === -1)
+      break;
+    if (text[labelEnd + 1] !== "(") {
+      cursor = labelEnd + 1;
+      continue;
+    }
+    const sourceEnd = text.indexOf(")", labelEnd + 2);
+    if (sourceEnd === -1)
+      break;
+    if (sourceEnd === labelEnd + 2) {
+      cursor = labelEnd + 1;
+      continue;
+    }
+    const rawSrc = text.slice(labelEnd + 2, sourceEnd);
+    const titleMatch = rawSrc.match(/^([\s\S]*?)(?<!\s)(\s+["'][^"']*["'])\s*$/);
+    const urlPart = (titleMatch ? titleMatch[1] : rawSrc).trim().replace(/^<([^>]+)>$/, "$1");
+    const titlePart = titleMatch ? titleMatch[2] : "";
+    if (urlPart && !/^(?:https?:\/\/|\/|data:|blob:)/i.test(urlPart)) {
+      const imageId = resolveAssetId(urlPart, assetMap);
+      if (imageId) {
+        const alt = text.slice(cursor + 2, labelEnd);
+        output.push(text.slice(copied, cursor), `![${alt}](/api/v1/images/${encodeURIComponent(imageId)}${titlePart})`);
+        copied = sourceEnd + 1;
+      }
+    }
+    cursor = sourceEnd + 1;
+  }
+  return output.length ? output.join("") + text.slice(copied) : text;
+}
+function resolveAssetReferences(raw, assetMap) {
+  if (!assetMap || Object.keys(assetMap).length === 0)
+    return raw;
+  const resolveSegment = (segment) => {
+    let out = resolveRisuAssetTags(segment, assetMap);
+    out = resolveGalleryImageSourcesInHtml(out, assetMap);
+    out = resolveMarkdownImgTags(out, assetMap);
+    return out;
+  };
+  const pieces = [];
+  let cursor = 0;
+  FENCE_RE.lastIndex = 0;
+  for (let m = FENCE_RE.exec(raw);m; m = FENCE_RE.exec(raw)) {
+    pieces.push(resolveSegment(raw.slice(cursor, m.index)));
+    pieces.push(m[0]);
+    cursor = m.index + m[0].length;
+  }
+  pieces.push(resolveSegment(raw.slice(cursor)));
+  return pieces.join("");
+}
 function parseBlock(markdown) {
   return g.parse(markdown, { async: false, breaks: true, gfm: true });
 }
@@ -4372,9 +4546,10 @@ function splitAmbientElements(html, css) {
     temp.remove();
   }
 }
-function renderNotes(source) {
-  const raw = normalizeDocumentHtml(source.replace(/\r\n?/g, `
+function renderNotes(source, assetMap) {
+  const normalized = normalizeDocumentHtml(source.replace(/\r\n?/g, `
 `));
+  const raw = resolveAssetReferences(normalized, assetMap);
   const withMarkdown = applyMarkdown(raw);
   const cssBlocks = [];
   const markup = withMarkdown.replace(STYLE_TAG_RE, (_m, css) => {
@@ -4442,6 +4617,8 @@ function createNotesWindow(ctx) {
   const poppedOut = isPoppedOut();
   let settings = loadSettings();
   let notes = { status: "loading", text: "" };
+  let notesFresh = false;
+  let currentCharacterId = "";
   let open = poppedOut;
   let rendered = null;
   let renderedFor = "";
@@ -4602,7 +4779,7 @@ function createNotesWindow(ctx) {
           if (floatWidget) {
             floatWidget.moveTo(pendingLeft, pendingTop);
           } else {
-            root.style.top = `${pendingLeft}px`;
+            root.style.top = `${pendingTop}px`;
             root.style.left = `${pendingLeft}px`;
             root.style.right = "auto";
           }
@@ -4624,7 +4801,7 @@ function createNotesWindow(ctx) {
       if (floatWidget) {
         floatWidget.moveTo(pendingLeft, pendingTop);
       } else {
-        root.style.top = `${pendingLeft}px`;
+        root.style.top = `${pendingTop}px`;
         root.style.left = `${pendingLeft}px`;
       }
       savePrefs();
@@ -4706,11 +4883,20 @@ function createNotesWindow(ctx) {
   function hasNotes() {
     return notes.status === "ok" && notes.text.trim().length > 0;
   }
+  function serializeAssetMap(assetMap) {
+    if (!assetMap)
+      return "";
+    const keys = Object.keys(assetMap).sort();
+    if (keys.length === 0)
+      return "";
+    return keys.map((k) => `${k}=${assetMap[k]}`).join("&");
+  }
   function ensureRendered() {
-    if (renderedFor === notes.text && rendered)
+    const cacheKey = `${notes.text}\x00${serializeAssetMap(notes.assetMap)}`;
+    if (renderedFor === cacheKey && rendered)
       return;
     try {
-      rendered = renderNotes(notes.text);
+      rendered = renderNotes(notes.text, notes.assetMap);
     } catch (err) {
       console.error("[Looking Glass] Failed to render creator notes", err);
       rendered = {
@@ -4721,7 +4907,7 @@ function createNotesWindow(ctx) {
         hoisted: ""
       };
     }
-    renderedFor = notes.text;
+    renderedFor = cacheKey;
   }
   function syncGlobalLayer(active) {
     if (!active || !rendered || !rendered.ambientHtml.trim()) {
@@ -4745,9 +4931,19 @@ function createNotesWindow(ctx) {
     layer.root.innerHTML = rendered.ambientHtml;
     layerKey = renderedFor;
   }
-  function renderWindow() {
-    if (!open)
+  function unmountWindowDom() {
+    if (!windowKey && !content.innerHTML && !authorStyle.textContent)
       return;
+    windowKey = "";
+    authorStyle.textContent = "";
+    content.className = "lg-window-content";
+    content.innerHTML = "";
+  }
+  function renderWindow() {
+    if (!open) {
+      unmountWindowDom();
+      return;
+    }
     const key = `${notes.status}|${renderedFor}|${notes.text.length}|${settings.renderMode}|${layer ? 1 : 0}`;
     if (key === windowKey)
       return;
@@ -4807,12 +5003,29 @@ function createNotesWindow(ctx) {
     toggle,
     isOpen: () => open,
     hasNotes,
+    hasFreshNotes: () => notesFresh,
+    getCharacterId: () => currentCharacterId,
+    clearNotes() {
+      notesFresh = false;
+      currentCharacterId = "";
+      root.removeAttribute("data-char-id");
+      notes = { status: "loading", text: "" };
+      rendered = null;
+      renderedFor = "";
+      windowKey = "";
+      update();
+    },
     setNotes(payload) {
       notes = payload;
+      notesFresh = payload.status !== "loading";
       update();
     },
     setCharacterId(id) {
-      root.setAttribute("data-char-id", id);
+      currentCharacterId = id;
+      if (id)
+        root.setAttribute("data-char-id", id);
+      else
+        root.removeAttribute("data-char-id");
     },
     setSettings(next) {
       settings = next;
@@ -4820,6 +5033,9 @@ function createNotesWindow(ctx) {
       update();
     },
     destroy() {
+      unmountWindowDom();
+      rendered = null;
+      renderedFor = "";
       layer?.destroy();
       layer = null;
       hoistedStyle.clear();
@@ -4857,7 +5073,7 @@ function setup(ctx) {
       const settingsMount = ctx.ui.mount("settings_extensions");
       const settingsUI = createSettingsUI((settings) => {
         windowUI.setSettings(settings);
-        if (settings.renderMode === "global" && settings.alwaysInject && !windowUI.hasNotes()) {
+        if (settings.renderMode === "global" && settings.alwaysInject && !windowUI.hasFreshNotes()) {
           requestNotes();
         }
       });
@@ -4889,7 +5105,7 @@ function setup(ctx) {
       widgetContent.addEventListener("click", (e) => {
         e.stopPropagation();
         windowUI.toggle();
-        if (windowUI.isOpen()) {
+        if (windowUI.isOpen() && !windowUI.hasFreshNotes()) {
           requestNotes();
         }
       });
@@ -4902,12 +5118,24 @@ function setup(ctx) {
   }
   const msgUnsub = ctx.onBackendMessage((msg) => {
     if (msg.type === "notes_result") {
-      if (msg.characterId)
-        windowUI.setCharacterId(msg.characterId);
-      windowUI.setNotes({ status: msg.status ?? "ok", text: msg.notes ?? "" });
+      windowUI.setCharacterId(msg.characterId || "");
+      windowUI.setNotes({
+        status: msg.status ?? "ok",
+        text: msg.notes ?? "",
+        assetMap: msg.assetMap
+      });
     } else if (msg.type === "chat_switched") {
+      windowUI.clearNotes();
       if (windowUI.isOpen() || globalStylesWanted()) {
         requestNotes();
+      }
+    } else if (msg.type === "character_edited") {
+      const activeCharId = windowUI.getCharacterId();
+      if (!activeCharId || !msg.characterId || msg.characterId === activeCharId) {
+        windowUI.clearNotes();
+        if (windowUI.isOpen() || globalStylesWanted()) {
+          requestNotes();
+        }
       }
     }
   });
@@ -4917,7 +5145,9 @@ function setup(ctx) {
       const detail = e?.detail;
       if (detail && (detail.extensionId === "looking_glass" || detail.extensionId === "looking-glass")) {
         windowUI.show();
-        requestNotes();
+        if (!windowUI.hasFreshNotes()) {
+          requestNotes();
+        }
       }
     };
     window.addEventListener("spindle:desktop-widget-returned", handleReturned);

@@ -46,6 +46,200 @@ const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|apng|jpeg|jpg|gif|webp|avif|bmp)
 const FORBID_TAGS = ["script", "iframe", "frame", "object", "embed", "meta", "base", "link", "math", "style", "form"];
 const FORBID_ATTR = ["srcdoc", "formaction"];
 const ALLOWED_IMPORT_HOSTS = new Set(["fonts.googleapis.com"]);
+const GALLERY_IMAGE_REFERENCE_PREFIX = "gallery://";
+const RISU_IMG_TAG_RE = /<img="([^"]+)">/gi;
+
+// ── Gallery & Character Asset References ────────────────────────────────────
+
+function assetStem(name: string): string {
+  const base = name.split("/").pop() || name;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function resolveGalleryImageId(source: string, assetMap: Record<string, string>): string | undefined {
+  if (!source.toLowerCase().startsWith(GALLERY_IMAGE_REFERENCE_PREFIX)) return undefined;
+  const normalized = GALLERY_IMAGE_REFERENCE_PREFIX + source.slice(GALLERY_IMAGE_REFERENCE_PREFIX.length);
+  return assetMap[source] ?? assetMap[normalized] ?? assetMap[normalized.toLowerCase()];
+}
+
+function resolveAssetId(source: string, assetMap: Record<string, string>): string | undefined {
+  const trimmed = source.trim();
+  if (!trimmed) return undefined;
+  const galleryId = resolveGalleryImageId(trimmed, assetMap);
+  if (galleryId) return galleryId;
+  const cleaned = trimmed.startsWith("embeded://") ? trimmed.slice("embeded://".length) : trimmed;
+  return assetMap[cleaned] ?? assetMap[assetStem(cleaned)];
+}
+
+type ImageSourceReplacement = (match: string, before: string, quote: string, source: string, after: string) => string;
+
+function replaceHtmlImageSources(text: string, mode: "gallery" | "asset", replace: ImageSourceReplacement): string {
+  const images = /<img\b/gi;
+  let image = images.exec(text);
+  if (!image) return text;
+  const sources = mode === "gallery"
+    ? /(?=(\ssrc\s*=\s*(["'])([^"']+)\2))/gi
+    : /(?=(\bsrc=(["'])([^"']+)["']))/gi;
+  const nextSource = () => {
+    const source = sources.exec(text);
+    if (source) sources.lastIndex = source.index + 1;
+    return source;
+  };
+  sources.lastIndex = images.lastIndex;
+  let source = nextSource();
+  let end = 0;
+  let copied = 0;
+  const output: string[] = [];
+  do {
+    const prefixEnd = text.indexOf(">", images.lastIndex);
+    if (prefixEnd < 0) break;
+    if (source && source.index < images.lastIndex) {
+      sources.lastIndex = images.lastIndex;
+      source = nextSource();
+    }
+    let selected: { source: RegExpExecArray; end: number } | undefined;
+    while (source && source.index < prefixEnd) {
+      const attributeEnd = source.index + source[1].length;
+      if (end < attributeEnd) end = text.indexOf(">", attributeEnd);
+      if (end < 0) break;
+      selected = { source, end };
+      if (mode === "gallery") break;
+      source = nextSource();
+    }
+    if (selected) {
+      const { source: match, end: tagEnd } = selected;
+      const attributeStart = match.index + (mode === "gallery" ? 1 : 0);
+      output.push(text.slice(copied, image.index), replace(
+        text.slice(image.index, tagEnd + 1),
+        text.slice(images.lastIndex, attributeStart),
+        match[2],
+        match[3],
+        text.slice(match.index + match[1].length, tagEnd),
+      ));
+      copied = tagEnd + 1;
+      images.lastIndex = copied;
+    } else {
+      images.lastIndex = prefixEnd + 1;
+    }
+    if (end < 0) break;
+  } while ((image = images.exec(text)));
+  return output.length ? output.join("") + text.slice(copied) : text;
+}
+
+function resolveRisuAssetTags(text: string, assetMap: Record<string, string>): string {
+  if (!text.includes('<img="')) return text;
+  RISU_IMG_TAG_RE.lastIndex = 0;
+  return text.replace(RISU_IMG_TAG_RE, (match, assetName: string) => {
+    const imageId = resolveAssetId(assetName, assetMap);
+    if (imageId) return `\n\n![${assetName.replace(/[[\]]/g, "")}](/api/v1/images/${encodeURIComponent(imageId)})\n\n`;
+    return match;
+  });
+}
+
+function resolveGalleryImageSourcesInHtml(text: string, assetMap: Record<string, string>): string {
+  // CSS url(gallery://...) in <style> blocks and inline style attributes
+  text = text.replace(
+    /\burl\(\s*(["']?)(gallery:\/\/[^\s"'()]+)\1\s*\)/gi,
+    (match, _quote: string, source: string) => {
+      const imageId = resolveGalleryImageId(source, assetMap);
+      return imageId ? `url(/api/v1/images/${encodeURIComponent(imageId)})` : match;
+    },
+  );
+  // Unquoted HTML <img src=gallery://...>
+  text = text.replace(
+    /(<img\b[^>]*?\ssrc\s*=\s*)(gallery:\/\/[^\s"'<>]+)(?=[\s/>])/gi,
+    (match, before: string, source: string) => {
+      const imageId = resolveGalleryImageId(source, assetMap);
+      return imageId ? `${before}"/api/v1/images/${encodeURIComponent(imageId)}"` : match;
+    },
+  );
+  // Quoted HTML <img src="gallery://..."> or other mapped asset sources, keeping original attributes
+  return replaceHtmlImageSources(
+    text,
+    "gallery",
+    (match, before: string, quote: string, source: string, after: string) => {
+      const trimmed = source.trim();
+      if (/^(?:https?:\/\/|\/|data:|blob:)/i.test(trimmed)) return match;
+      const imageId = resolveAssetId(trimmed, assetMap);
+      if (!imageId) return match;
+      const localSource = `/api/v1/images/${encodeURIComponent(imageId)}`;
+      return `<img${before}src=${quote}${localSource}${quote}${after}>`;
+    },
+  );
+}
+
+function resolveMarkdownImgTags(text: string, assetMap: Record<string, string>): string {
+  let copied = 0;
+  let cursor = 0;
+  const output: string[] = [];
+  while ((cursor = text.indexOf("![", cursor)) !== -1) {
+    // Scan for closing `]`, respecting backslash-escaped `\[` and `\]` in alt text
+    let labelEnd = -1;
+    for (let i = cursor + 2; i < text.length; i++) {
+      if (text[i] === "\\") {
+        i++;
+        continue;
+      }
+      if (text[i] === "]") {
+        labelEnd = i;
+        break;
+      }
+    }
+    if (labelEnd === -1) break;
+    if (text[labelEnd + 1] !== "(") {
+      cursor = labelEnd + 1;
+      continue;
+    }
+    const sourceEnd = text.indexOf(")", labelEnd + 2);
+    if (sourceEnd === -1) break;
+    if (sourceEnd === labelEnd + 2) {
+      cursor = labelEnd + 1;
+      continue;
+    }
+    const rawSrc = text.slice(labelEnd + 2, sourceEnd);
+    const titleMatch = rawSrc.match(/^([\s\S]*?)(?<!\s)(\s+["'][^"']*["'])\s*$/);
+    const urlPart = (titleMatch ? titleMatch[1] : rawSrc).trim().replace(/^<([^>]+)>$/, "$1");
+    const titlePart = titleMatch ? titleMatch[2] : "";
+
+    if (urlPart && !/^(?:https?:\/\/|\/|data:|blob:)/i.test(urlPart)) {
+      const imageId = resolveAssetId(urlPart, assetMap);
+      if (imageId) {
+        const alt = text.slice(cursor + 2, labelEnd);
+        output.push(text.slice(copied, cursor), `![${alt}](/api/v1/images/${encodeURIComponent(imageId)}${titlePart})`);
+        copied = sourceEnd + 1;
+      }
+    }
+    cursor = sourceEnd + 1;
+  }
+  return output.length ? output.join("") + text.slice(copied) : text;
+}
+
+/**
+ * Rewrite `gallery://...`, `embeded://...`, `<img="...">`, and mapped character
+ * asset references in non-fenced regions to `/api/v1/images/<imageId>`.
+ */
+export function resolveAssetReferences(raw: string, assetMap?: Record<string, string>): string {
+  if (!assetMap || Object.keys(assetMap).length === 0) return raw;
+
+  const resolveSegment = (segment: string): string => {
+    let out = resolveRisuAssetTags(segment, assetMap);
+    out = resolveGalleryImageSourcesInHtml(out, assetMap);
+    out = resolveMarkdownImgTags(out, assetMap);
+    return out;
+  };
+
+  const pieces: string[] = [];
+  let cursor = 0;
+  FENCE_RE.lastIndex = 0;
+  for (let m = FENCE_RE.exec(raw); m; m = FENCE_RE.exec(raw)) {
+    pieces.push(resolveSegment(raw.slice(cursor, m.index)));
+    pieces.push(m[0]);
+    cursor = m.index + m[0].length;
+  }
+  pieces.push(resolveSegment(raw.slice(cursor)));
+  return pieces.join("");
+}
 
 // ── Markdown ────────────────────────────────────────────────────────────────
 
@@ -299,8 +493,9 @@ export function splitAmbientElements(html: string, css: string): { ambientHtml: 
 
 // ── Public API ──────────────────────────────────────────────────────────────
 
-export function renderNotes(source: string): RenderedNotes {
-  const raw = normalizeDocumentHtml(source.replace(/\r\n?/g, "\n"));
+export function renderNotes(source: string, assetMap?: Record<string, string>): RenderedNotes {
+  const normalized = normalizeDocumentHtml(source.replace(/\r\n?/g, "\n"));
+  const raw = resolveAssetReferences(normalized, assetMap);
   const withMarkdown = applyMarkdown(raw);
 
   const cssBlocks: string[] = [];
